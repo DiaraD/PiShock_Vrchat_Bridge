@@ -1,0 +1,62 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt "pyinstaller>=6.12,<7" "pytest>=8,<10"
+      - run: python -m pytest -q
+      - run: pyinstaller --clean --noconfirm --onefile --windowed --name PiShock-VRChat-Bridge --collect-submodules websockets --collect-submodules zeroconf main.py
+      - name: The program starts and stays open
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\PiShock-VRChat-Bridge.exe -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "It closed by itself with code $($p.ExitCode)" }
+          $title = (Get-Process PiShock-VRChat-Bridge | Where-Object MainWindowTitle).MainWindowTitle
+          Write-Host "Window: $title"
+          if ($title -notlike "PiShock VRChat Bridge*") { throw "No bridge window, found: $title" }
+          Get-Process PiShock-VRChat-Bridge | Stop-Process -Force
+      - name: Pack
+        shell: pwsh
+        run: |
+          $d = "PiShock-VRChat-Bridge"
+          New-Item $d -ItemType Directory | Out-Null
+          Copy-Item dist\PiShock-VRChat-Bridge.exe, README.md, LICENSE $d
+          Copy-Item licenses $d -Recurse
+          Copy-Item (Join-Path $env:pythonLocation "LICENSE.txt") "$d\licenses\Python.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PiShock-VRChat-Bridge
+          path: PiShock-VRChat-Bridge
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PiShock-VRChat-Bridge
+          path: PiShock-VRChat-Bridge
+      - run: zip -r PiShock-VRChat-Bridge.zip PiShock-VRChat-Bridge
+      - run: gh release create "$GITHUB_REF_NAME" PiShock-VRChat-Bridge.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

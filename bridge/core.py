@@ -1,0 +1,128 @@
+"""The rules: one press on the avatar = one command = Success only if the PiShock server confirmed it."""
+from __future__ import annotations
+import asyncio
+import time
+from .pishock import reason
+from .settings import Settings
+
+P = "VRCOSC/PiShock/"       # the names that V5 and V6 of the collar already use
+BUTTONS = {P + "Shock": "zap", P + "Vibrate": "vibrate", P + "Beep": "beep"}
+STRENGTH, SUCCESS = P + "Intensity", P + "Success"
+AVATAR_ON, AVATAR_LOCK = "SHOCK/PiShockRemoteActivated", "SHOCK/ManualLock"
+PREFIX = "/avatar/parameters/"
+
+
+class Core:
+    MIN_GAP = 0.8           # seconds between two commands, so that the hub is not flooded
+    TOO_LATE = 4.0          # the avatar gives up after 5 s; a later Success would start the next particles
+
+    def __init__(self, settings: Settings, send, read, emit):
+        self.settings, self.send, self.read, self.emit = settings, send, read, emit
+        self.broker = None
+        self.stopped = False
+        self.strength: float | None = None
+        self.last_heard = -1e9
+        self._down: dict[str, bool] = {}
+        self._busy_until = self._runs_until = self._own_success = self._warned = -1e9
+        self._round = 0     # goes up with every stop
+        self._tasks: set[asyncio.Task] = set()
+
+    def _start(self, job) -> None:
+        task = asyncio.ensure_future(job)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def on_message(self, address: str, value) -> None:
+        now = time.monotonic()
+        self.last_heard = now
+        if address == "/avatar/change":
+            self.strength = None    # ask VRChat again if the new avatar does not tell it
+            self._down.clear()
+            return
+        name = address[len(PREFIX):] if address.startswith(PREFIX) else ""
+        if name in BUTTONS:
+            down, self._down[name] = self._down.get(name, False), bool(value)
+            if value and not down:
+                self._start(self.fire(BUTTONS[name]))
+        elif name == STRENGTH and isinstance(value, (int, float)):
+            self.strength = float(value)
+        elif name == SUCCESS and value and now > self._own_success + 2 and now > self._warned + 60:
+            self._warned = now
+            self.emit("log", "WARNING: another program also answers the avatar. Switch off the PiShock module in "
+                             "VRCOSC, or every press fires twice")
+        elif ((name == AVATAR_ON and not value) or (name == AVATAR_LOCK and value)) and now < self._runs_until:
+            self._start(self.stop("switched off on the avatar"))
+
+    async def _percent(self, action: str) -> int:
+        if action == "beep":
+            return 0
+        value = self.strength
+        if value is None:
+            value = await asyncio.get_running_loop().run_in_executor(None, self.read, STRENGTH)
+            if isinstance(value, (int, float)):
+                self.strength = float(value)
+        if not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise ValueError("the strength is not known yet. Press up or down once")
+        percent = min(round(value * 100), self.settings.zap_max if action == "zap" else self.settings.vibrate_max)
+        if percent < 1:
+            raise ValueError("the strength or the maximum is 0 %")
+        return percent
+
+    async def fire(self, action: str, only=None) -> bool:
+        """only: a single shocker, for the test beep of the window (does not tell the avatar)."""
+        begin, current = time.monotonic(), self._round
+        targets = [only] if only else self.settings.ticked
+        try:
+            if self.stopped:
+                raise ValueError("the bridge is stopped")
+            if begin < self._busy_until:
+                raise ValueError("the last one is still running")
+            if self.broker is None or not self.broker.connected:
+                raise ValueError("PiShock is not connected")
+            if not targets:
+                raise ValueError("no shocker is ticked")
+            targets, paused = [s for s in targets if not s.paused], [s for s in targets if s.paused]
+            for s in paused:
+                self.emit("log", f"{s.name} is paused on pishock.com. Press Refresh after unpausing it")
+            if not targets:
+                raise ValueError("nothing to send to")
+            seconds = getattr(self.settings, action + "_s")
+            self._busy_until = begin + max(seconds, self.MIN_GAP)       # before the first await: no double fire
+            try:
+                percent = await self._percent(action)
+            except ValueError:
+                self._busy_until = -1e9
+                raise
+            if current != self._round:
+                raise ValueError("stopped")
+        except ValueError as exc:
+            self.emit("log", f"{action.capitalize()} not sent: {exc}")
+            return False
+        self._runs_until = time.monotonic() + seconds + 1
+        what = f"{action.capitalize()} {seconds:g} s" + (f" at {percent} %" if action != "beep" else "")
+        results = await asyncio.gather(*(self.broker.publish(s, action, percent, round(seconds * 1000)) for s in targets),
+                                       return_exceptions=True)
+        for s, r in zip(targets, results):
+            self.emit("log", f"{what} on {s.name}: " + (f"NOT confirmed, {reason(r)}" if isinstance(r, Exception) else "confirmed"))
+        good = any(not isinstance(r, BaseException) for r in results)
+        if good and only is None and current == self._round and time.monotonic() - begin < self.TOO_LATE:
+            await self._success(seconds, current)
+        return good
+
+    async def _success(self, seconds: float, current: int) -> None:
+        """Success stays on as long as the command runs, so that the avatar's effect can end with it."""
+        end = time.monotonic() + max(seconds, 0.4)      # 0.4: long enough for the animator to see it
+        self._busy_until = max(self._busy_until, end + 0.3)     # never on when the next press starts
+        self._own_success = end
+        self.send(SUCCESS, True)
+        while time.monotonic() < end and current == self._round:
+            await asyncio.sleep(0.05)
+        self._own_success = time.monotonic()
+        self.send(SUCCESS, False)
+
+    async def stop(self, why: str) -> None:
+        self._round += 1
+        self._runs_until = -1e9
+        targets = self.settings.shockers     # all of them, also one that was just unticked
+        sent = [await self.broker.stop(s) for s in targets] if self.broker else []
+        self.emit("log", f"STOP ({why}): " + ("sent" if sent and all(sent) else "NOT sent, PiShock is not reachable" if targets else "no shocker known"))
