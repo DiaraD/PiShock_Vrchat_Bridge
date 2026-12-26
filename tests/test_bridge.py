@@ -26,7 +26,7 @@ class Rig:
         self.core = Core(self.settings, lambda n, v: self.sent.append((n, v)), lambda n: self.vrchat_value, self.emit)
         self.core.MIN_GAP = 0
         self.vrchat_value = None
-        self.broker = self.core.broker = Broker("diara", "secret-key", 7, self.emit, f"ws://127.0.0.1:{port}")
+        self.broker = self.core.services["pishock"] = Broker("diara", "secret-key", 7, self.emit, f"ws://127.0.0.1:{port}")
         self.broker.ACK_TIMEOUT = .5
         self.task = asyncio.create_task(self.broker.run())
         while not self.broker.connected:

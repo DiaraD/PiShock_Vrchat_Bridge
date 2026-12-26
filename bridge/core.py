@@ -1,4 +1,4 @@
-"""The rules: one press on the avatar = one command = Success only if the PiShock server confirmed it."""
+"""The rules: one press on the avatar = one command = Success only if the server of the shocker confirmed it."""
 from __future__ import annotations
 import asyncio
 import time
@@ -10,6 +10,7 @@ BUTTONS = {P + "Shock": "zap", P + "Vibrate": "vibrate", P + "Beep": "beep"}
 STRENGTH, SUCCESS = P + "Intensity", P + "Success"
 AVATAR_ON, AVATAR_LOCK = "SHOCK/PiShockRemoteActivated", "SHOCK/ManualLock"
 PREFIX = "/avatar/parameters/"
+NAMES = {"pishock": "PiShock", "openshock": "OpenShock"}
 
 
 class Core:
@@ -18,7 +19,7 @@ class Core:
 
     def __init__(self, settings: Settings, send, read, emit):
         self.settings, self.send, self.read, self.emit = settings, send, read, emit
-        self.broker = None
+        self.services: dict = {}        # "pishock" and "openshock", the ones that are set up
         self.stopped = False
         self.strength: float | None = None
         self.last_heard = -1e9
@@ -77,16 +78,23 @@ class Core:
                 raise ValueError("the bridge is stopped")
             if begin < self._busy_until:
                 raise ValueError("the last one is still running")
-            if self.broker is None or not self.broker.connected:
-                raise ValueError("PiShock is not connected")
             if not targets:
                 raise ValueError("no shocker is ticked")
+            away = {s.service for s in targets if not getattr(self.services.get(s.service), "connected", False)}
+            targets = [s for s in targets if s.service not in away]
+            missing = " and ".join(NAMES[x] for x in sorted(away, reverse=True))
+            if away and not targets:
+                raise ValueError(f"{missing} is not connected")
+            if away:
+                self.emit("log", f"{missing} is not connected, NOT sent there")
             targets, paused = [s for s in targets if not s.paused], [s for s in targets if s.paused]
             for s in paused:
-                self.emit("log", f"{s.name} is paused on pishock.com. Press Refresh after unpausing it")
+                self.emit("log", f"{s.name} is paused. Press Refresh after unpausing it")
             if not targets:
                 raise ValueError("nothing to send to")
             seconds = getattr(self.settings, action + "_s")
+            if any(s.service == "openshock" for s in targets):
+                seconds = max(seconds, 0.3)     # OpenShock takes nothing shorter
             self._busy_until = begin + max(seconds, self.MIN_GAP)       # before the first await: no double fire
             try:
                 percent = await self._percent(action)
@@ -100,10 +108,13 @@ class Core:
             return False
         self._runs_until = time.monotonic() + seconds + 1
         what = f"{action.capitalize()} {seconds:g} s" + (f" at {percent} %" if action != "beep" else "")
-        results = await asyncio.gather(*(self.broker.publish(s, action, percent, round(seconds * 1000)) for s in targets),
-                                       return_exceptions=True)
+
+        async def one(s):
+            await self.services[s.service].publish(s, action, percent, round(seconds * 1000))
+            return round((time.monotonic() - begin) * 1000)     # from the press reaching the bridge to the reply
+        results = await asyncio.gather(*map(one, targets), return_exceptions=True)
         for s, r in zip(targets, results):
-            self.emit("log", f"{what} on {s.name}: " + (f"NOT confirmed, {reason(r)}" if isinstance(r, Exception) else "confirmed"))
+            self.emit("log", f"{what} on {s.name}: " + (f"NOT confirmed, {reason(r)}" if isinstance(r, Exception) else f"confirmed in {r} ms"))
         good = any(not isinstance(r, BaseException) for r in results)
         if good and only is None and current == self._round and time.monotonic() - begin < self.TOO_LATE:
             await self._success(seconds, current)
@@ -124,5 +135,7 @@ class Core:
         self._round += 1
         self._runs_until = -1e9
         targets = self.settings.shockers     # all of them, also one that was just unticked
-        sent = [await self.broker.stop(s) for s in targets] if self.broker else []
-        self.emit("log", f"STOP ({why}): " + ("sent" if sent and all(sent) else "NOT sent, PiShock is not reachable" if targets else "no shocker known"))
+        sent = await asyncio.gather(*(self.services[s.service].stop(s) for s in targets if s.service in self.services))
+        failed = sorted({NAMES[s.service] for s, ok in zip([s for s in targets if s.service in self.services], sent) if not ok})
+        self.emit("log", f"STOP ({why}): " + (f"NOT sent, {' and '.join(failed)} is not reachable" if failed else
+                                              "sent" if sent else "no shocker connected"))

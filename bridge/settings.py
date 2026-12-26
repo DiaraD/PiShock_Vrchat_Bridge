@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import os
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -12,20 +13,28 @@ def folder(name: str = "PiShockVRChatBridge") -> Path:
 
 @dataclass
 class Shocker:
-    client_id: int          # the hub
-    shocker_id: int
+    client_id: int | str    # the hub. PiShock counts, OpenShock uses UUIDs
+    shocker_id: int | str
     name: str = "Shocker"
     paused: bool = False
     on: bool = False        # ticked in the window
+    service: str = "pishock"
 
     @property
     def uid(self) -> str:
-        return f"{self.client_id}:{self.shocker_id}"
+        return f"{self.client_id}:{self.shocker_id}" if self.service == "pishock" else str(self.shocker_id)
 
 
 # name: (lowest, highest)
 LIMITS = {"zap_max": (0, 100), "vibrate_max": (0, 100),
           "zap_s": (0.1, 15), "vibrate_s": (0.1, 15), "beep_s": (0.1, 15)}
+
+
+def _shocker(x: dict) -> Shocker:
+    service = str(x.get("service", "pishock"))
+    kind = {"pishock": int, "openshock": lambda v: str(uuid.UUID(v))}[service]
+    return Shocker(kind(x["client_id"]), kind(x["shocker_id"]), str(x.get("name", "Shocker")),
+                   bool(x.get("paused")), bool(x.get("on")), service)
 
 
 @dataclass
@@ -37,6 +46,7 @@ class Settings:
     zap_s: float = 1.0
     vibrate_s: float = 1.0
     beep_s: float = 1.0
+    openshock_url: str = "https://api.openshock.app"      # change it for an own OpenShock server
     listen_port: int = 0    # 0 = VRChat finds the bridge by itself (OSCQuery)
     shockers: list[Shocker] = field(default_factory=list)
 
@@ -78,8 +88,8 @@ class Settings:
             data = json.loads(path.read_text(encoding="utf-8"))
             s.username, s.user_id = str(data.get("username", "")), int(data.get("user_id", 0))
             s.listen_port = int(data.get("listen_port", 0))
-            s.shockers = [Shocker(int(x["client_id"]), int(x["shocker_id"]), str(x.get("name", "Shocker")),
-                                  bool(x.get("paused")), bool(x.get("on"))) for x in data.get("shockers", [])]
+            s.openshock_url = str(data.get("openshock_url") or s.openshock_url)
+            s.shockers = [_shocker(x) for x in data.get("shockers", [])]
             for name in LIMITS:
                 if name in data:
                     s.set(name, data[name])
@@ -118,14 +128,14 @@ def _crypt(data: bytes, decrypt: bool) -> bytes:
         free(ctypes.cast(result.data, ctypes.c_void_p))
 
 
-def save_key(key: str) -> None:
-    path = folder() / "credential.dpapi"
+def save_key(key: str, file: str = "credential") -> None:
+    path = folder() / f"{file}.dpapi"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_crypt(key.encode("utf-8"), False))
 
 
-def load_key(app: str = "PiShockVRChatBridge") -> str:
-    path = folder(app) / "credential.dpapi"
+def load_key(app: str = "PiShockVRChatBridge", file: str = "credential") -> str:
+    path = folder(app) / f"{file}.dpapi"
     return _crypt(path.read_bytes(), True).decode("utf-8") if path.exists() else ""
 
 

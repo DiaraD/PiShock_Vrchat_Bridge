@@ -7,7 +7,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk
-from . import __version__, pishock, settings as store
+from . import __version__, openshock, pishock, settings as store
 from .core import Core
 from .settings import LIMITS, Settings, Shocker
 from .vrchat import VRChat
@@ -27,7 +27,7 @@ class Engine:
             emit("log", f"Port {settings.listen_port} is used by another program. The bridge takes a free one")
             self.vrchat = VRChat(self._message, emit)
         self.core = Core(settings, self.vrchat.send, self.vrchat.read, emit)
-        self._broker_task: asyncio.Task | None = None
+        self._running: dict[str, asyncio.Task] = {}      # one connection per service
         self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
 
     def start(self) -> None:
@@ -42,7 +42,7 @@ class Engine:
             self.loop.call_soon_threadsafe(self.core.on_message, address, value)
 
     async def connect(self, username: str, key: str, extra: list[Shocker] = ()) -> None:
-        """Log in, read the shocker list, then keep the connection open."""
+        """PiShock: log in, read the shocker list, then keep the connection open."""
         s, run = self.settings, self.loop.run_in_executor
         try:
             if username != s.username or not s.user_id:
@@ -60,19 +60,37 @@ class Engine:
             return
         finally:
             self.emit("shockers", None)
-        await self._drop_broker()
-        self.core.broker = pishock.Broker(username, key, s.user_id, self.emit)
-        self._broker_task = asyncio.create_task(self.core.broker.run())
+        await self._use("pishock", pishock.Broker(username, key, s.user_id, self.emit))
 
-    async def _drop_broker(self) -> None:
-        if self._broker_task:
-            self._broker_task.cancel()
-            await asyncio.gather(self._broker_task, return_exceptions=True)
-            self._broker_task = None
+    async def connect_openshock(self, token: str) -> None:
+        try:
+            service = openshock.OpenShock(token, self.emit, self.settings.openshock_url)
+        except pishock.PiShockError as exc:
+            self.emit("log", str(exc))
+            return
+        await self._use("openshock", service)
+        try:
+            self.settings.merge(await service.shockers())
+            self.settings.save()
+        except Exception as exc:
+            self.emit("log", f"Could not read the OpenShock shocker list: {pishock.reason(exc)}")
+        self.emit("shockers", None)
+
+    async def _use(self, name: str, service) -> None:
+        await self._drop(name)
+        self.core.services[name] = service
+        self._running[name] = asyncio.create_task(service.run())
+
+    async def _drop(self, *names: str) -> None:
+        for name in names or list(self._running):
+            task = self._running.pop(name, None)
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def close(self) -> None:
         try:
-            self.do(self._drop_broker()).result(3)
+            self.do(self._drop()).result(3)
         except Exception:
             pass
         self.vrchat.close()
@@ -84,9 +102,9 @@ class Window:
         self.root, self.events = root, queue.Queue()
         self.settings = Settings.load()
         self.engine = Engine(self.settings, lambda kind, data: self.events.put((kind, data)))
-        root.title(f"PiShock VRChat Bridge {__version__}")
+        root.title(f"PiShock VRChat Bridge {__version__} - for PiShock and OpenShock")
         root.configure(bg=BG)
-        root.minsize(470, 640)
+        root.minsize(560, 760)
         self._style()
         self._build()
         self._show_shockers()
@@ -99,8 +117,15 @@ class Window:
             self.log("The saved API key can't be read. Enter it again")
         if key and self.settings.username:
             self.engine.do(self.engine.connect(self.settings.username, key))
-        else:
-            self.log("Enter your PiShock username and API key, then press Connect")
+        try:
+            token = store.load_key(file="openshock")
+        except Exception:
+            token = ""
+            self.log("The saved OpenShock token can't be read. Enter it again")
+        if token:
+            self.engine.do(self.engine.connect_openshock(token))
+        if not token and not (key and self.settings.username):
+            self.log("Fill in PiShock or OpenShock, whichever you have, then press Connect")
         self._tick()
 
     # ---- look
@@ -138,21 +163,27 @@ class Window:
         top = tk.Frame(self.body, bg=BG)
         top.pack(fill="x", padx=16, pady=(12, 6))
         self.pi_label = self._label(top, bg=BG)
+        self.os_label = self._label(top, bg=BG)
         self.vr_label = self._label(top, bg=BG)
-        self.pi_label.pack(side="left")
-        self.vr_label.pack(side="left", padx=18)
-        self._status(self.pi_label, "PiShock", "not connected", RED)
+        for column, label in enumerate((self.vr_label, self.pi_label, self.os_label)):
+            label.grid(row=0, column=column, sticky="w", padx=(0, 16))
+        self._status(self.pi_label, "PiShock", "not set up", MUTED)
+        self._status(self.os_label, "OpenShock", "not set up", MUTED)
         self.stop_button = ttk.Button(self.body, text="STOP", style="Stop.TButton", command=self.stop)
         self.stop_button.pack(fill="x", padx=12, pady=(2, 0))
 
-        c = self._card("PiShock account")
+        c = self._card("Accounts: fill in the one you have, or both")
         c.columnconfigure(1, weight=1)
         self.user, self.key = tk.StringVar(value=self.settings.username), tk.StringVar()
-        self._label(c, "Username").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self._label(c, "PiShock username").grid(row=0, column=0, sticky="w", padx=(0, 10))
         ttk.Entry(c, textvariable=self.user).grid(row=0, column=1, sticky="ew", pady=2)
-        self._label(c, "API key").grid(row=1, column=0, sticky="w")
+        self._label(c, "PiShock API key").grid(row=1, column=0, sticky="w")
         ttk.Entry(c, textvariable=self.key, show="•").grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Button(c, text="Connect", style="Gold.TButton", command=self.connect).grid(row=0, column=2, rowspan=2, sticky="ns", padx=(8, 0), pady=2)
+        self.token = tk.StringVar()
+        self._label(c, "OpenShock token").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(c, textvariable=self.token, show="•").grid(row=3, column=1, sticky="ew", pady=(8, 0))
+        ttk.Button(c, text="Connect", style="Gold.TButton", command=self.connect_openshock).grid(row=3, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
         if store.big_bridge_available() and not self.settings.username:
             ttk.Button(c, text="Use the login of the DG-LAB bridge", command=self.take_login).grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
 
@@ -215,7 +246,7 @@ class Window:
                 s.on = var.get()
                 self.settings.save()
             box = ttk.Checkbutton(self.list_card, variable=var, command=tick,
-                                  text=f"{s.name}  ({s.uid})" + ("  paused" if s.paused else ""))
+                                  text=f"{s.name}  ({'PiShock ' + s.uid if s.service == 'pishock' else 'OpenShock'})" + ("  paused" if s.paused else ""))
             box.var = var
             box.grid(row=row, column=0, sticky="w", pady=1)
             ttk.Button(self.list_card, text="Test beep", command=lambda s=s: self.engine.do(self.engine.core.fire("beep", s))).grid(row=row, column=1, pady=1)
@@ -224,7 +255,7 @@ class Window:
         add = tk.Frame(self.list_card, bg=CARD)
         add.grid(row=99, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         hub, shocker = tk.StringVar(), tk.StringVar()
-        for title, var in (("Hub ID", hub), ("Shocker ID", shocker)):
+        for title, var in (("PiShock by hand: hub ID", hub), ("shocker ID", shocker)):
             self._label(add, title, fg=MUTED, font=self.small).pack(side="left", padx=(0, 4))
             ttk.Entry(add, textvariable=var, width=7).pack(side="left", padx=(0, 8))
 
@@ -256,7 +287,28 @@ class Window:
         self.key.set("")
         self.engine.do(self.engine.connect(user, key))
 
-    refresh = connect
+    def connect_openshock(self) -> None:
+        token = self.token.get().strip()
+        try:
+            if token:
+                store.save_key(token, "openshock")
+            else:
+                token = store.load_key(file="openshock")
+        except Exception as exc:
+            self.log(f"The token is used now but could not be saved ({type(exc).__name__})" if token else "The OpenShock token is missing")
+        self.token.set("")
+        if token:
+            self.engine.do(self.engine.connect_openshock(token))
+        else:
+            self.log("The OpenShock token is missing. Make one on openshock.app with the permission shockers.use")
+
+    def refresh(self) -> None:
+        """Read the lists again, only where something is set up."""
+        services = self.engine.core.services
+        if "openshock" in services:
+            self.connect_openshock()
+        if "pishock" in services or "openshock" not in services:
+            self.connect()
 
     def _save_key(self, key: str) -> None:
         try:
@@ -287,7 +339,7 @@ class Window:
                                    style="Gold.TButton" if core.stopped else "Stop.TButton")
 
     def log(self, line: str) -> None:
-        tag = "good" if line.endswith(": confirmed") else "bad" if any(
+        tag = "good" if ": confirmed in " in line else "bad" if any(
             w in line for w in ("NOT", "not sent", "WARNING", "can't", "failed", "error", "paused")) else ""
         self.text.configure(state="normal")
         self.text.insert("end", time.strftime("%H:%M:%S  ") + line + "\n", tag)
@@ -306,6 +358,8 @@ class Window:
                 self.log(data)
             elif kind == "pishock":
                 self._status(self.pi_label, "PiShock", data, GREEN if data == "connected" else RED)
+            elif kind == "openshock":
+                self._status(self.os_label, "OpenShock", data, GREEN if data == "connected" else RED)
             elif kind == "shockers":
                 self._show_shockers()
         heard = time.monotonic() - self.engine.core.last_heard
