@@ -22,7 +22,7 @@
 2. If you use VRCOSC, **switch its PiShock module off**, or every press fires twice.
 3. Fill in the account you have and press **Connect**:
    - PiShock: username and API key.
-   - OpenShock: an API token from openshock.app with the permission `shockers.use`. Leave its minimum strength at 0: a token with a minimum makes OpenShock raise weaker commands, so the bridge does not send those.
+   - OpenShock (new, not yet tried with a real OpenShock device, reports are welcome): an API token from openshock.app with the permission `shockers.use`. Leave its minimum strength at 0: a token with a minimum makes OpenShock raise weaker commands, so the bridge does not send those.
 4. Tick your shocker. **Test beep** shows which one it is.
 5. In VRChat: Action Menu > Options > OSC > Enabled.
 
