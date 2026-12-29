@@ -57,6 +57,12 @@ jobs:
           name: PiShock-VRChat-Bridge
           path: PiShock-VRChat-Bridge
       - run: zip -r PiShock-VRChat-Bridge.zip PiShock-VRChat-Bridge
-      - run: gh release create "$GITHUB_REF_NAME" PiShock-VRChat-Bridge.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+      # a release made by hand on GitHub gets the program added, otherwise a new one is made
+      - run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" PiShock-VRChat-Bridge.zip --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" PiShock-VRChat-Bridge.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
