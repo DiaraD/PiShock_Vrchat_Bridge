@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 from . import __version__, openshock, pishock, settings as store
 from .core import Core
@@ -14,6 +15,14 @@ from .vrchat import VRChat
 
 BG, CARD, FIELD, LINE = "#121212", "#1e1e1e", "#2a2a2a", "#383838"
 TEXT, MUTED, GOLD, GREEN, RED, AMBER = "#ededed", "#a8a8a8", "#f2d27e", "#5fd39a", "#ff6470", "#f0b64a"
+
+ICON = Path(__file__).with_name("icon.ico")
+
+
+def set_icon(root: tk.Tk) -> None:
+    """The guy from the remote, for the window and the taskbar. Only Windows can read an .ico here."""
+    if sys.platform == "win32":
+        root.iconbitmap(default=str(ICON))
 
 
 class Engine:
@@ -104,6 +113,10 @@ class Window:
         self.engine = Engine(self.settings, lambda kind, data: self.events.put((kind, data)))
         root.title(f"PiShock VRChat Bridge {__version__} - for PiShock and OpenShock")
         root.configure(bg=BG)
+        try:
+            set_icon(root)
+        except tk.TclError:
+            pass        # no icon is no reason not to start
         root.minsize(560, 760)
         self._style()
         self._build()

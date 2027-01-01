@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="96" align="right" alt="">
+
 # PiShock VRChat Bridge
 
 **Control real shockers through VRChat.** A small Windows program between VRChat and [PiShock](https://pishock.com) or [OpenShock](https://openshock.org). The avatar asks for a zap, a vibration or a beep, the bridge sends it to your shocker and tells the avatar when the server has confirmed it.

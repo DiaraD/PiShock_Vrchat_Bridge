@@ -317,3 +317,19 @@ def test_osc_and_oscquery():
     finally:
         v.close()
         web.shutdown()
+
+
+def test_icon():
+    import struct
+    import sys
+    import pytest
+    pytest.importorskip("tkinter")
+    from bridge.app import ICON, set_icon
+    data = ICON.read_bytes()
+    _, kind, count = struct.unpack("<HHH", data[:6])
+    assert kind == 1 and {16, 32, 48} <= {data[6 + 16 * i] for i in range(count)}
+    if sys.platform == "win32":
+        import tkinter as tk
+        root = tk.Tk()
+        set_icon(root)
+        root.destroy()

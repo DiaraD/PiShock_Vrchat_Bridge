@@ -20,7 +20,16 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt "pyinstaller>=6.12,<7" "pytest>=8,<10"
       - run: python -m pytest -q
-      - run: pyinstaller --clean --noconfirm --onefile --windowed --name PiShock-VRChat-Bridge --collect-submodules websockets --collect-submodules zeroconf main.py
+      - run: pyinstaller --clean --noconfirm --onefile --windowed --name PiShock-VRChat-Bridge --icon bridge/icon.ico --add-data "bridge/icon.ico;bridge" --collect-submodules websockets --collect-submodules zeroconf main.py
+      - name: The icon is on the program and inside it
+        shell: pwsh
+        run: |
+          if (-not (pyi-archive_viewer -l dist\PiShock-VRChat-Bridge.exe | Select-String "icon.ico")) { throw "icon.ico is not packed" }
+          Add-Type -AssemblyName System.Drawing
+          $b = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path dist\PiShock-VRChat-Bridge.exe)).ToBitmap()
+          $c = $b.GetPixel(9, 18)
+          Write-Host "$($b.Width) x $($b.Height), eye: $c"
+          if ($c.R -ne 70 -or $c.G -ne 255 -or $c.B -ne 60) { throw "That is not our icon" }
       - name: The program starts and stays open
         shell: pwsh
         run: |
