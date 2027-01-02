@@ -34,6 +34,8 @@ Key and token are encrypted for your Windows account and never written to the lo
 Own OpenShock server: set `openshock_url` in `%APPDATA%\PiShockVRChatBridge\settings.json`. OpenShock takes nothing shorter than 0.3 seconds, shorter settings are sent as 0.3.
 
 ## The PiShock hub on USB (new in 1.2.0)
+New and so far only tested with a simulated hub, not with a real one. Reports are welcome. It is off until you switch it on.
+
 Plug the hub into the PC with a cable that carries data and tick **Use the PiShock hub on USB when it is plugged in**.
 
 - The hub repeats every command it takes, and only then the avatar hears `Success`. It means the hub has it, not that the shocker heard it.
