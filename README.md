@@ -36,7 +36,7 @@ Own OpenShock server: set `openshock_url` in `%APPDATA%\PiShockVRChatBridge\sett
 ## The hub on USB
 Plug the hub into the PC with a cable that carries data and tick **Use the hub on USB when it is plugged in**. Works with PiShock hubs (Next and Lite, PiShock's firmware) and with hubs that run the OpenShock firmware, one hub at a time.
 
-New and so far only tested with simulated hubs. Reports are welcome. It is off until you switch it on. Test it first with **Test beep** and with the shocker off your body.
+Used with a real PiShock hub (firmware 3.1.2), which confirmed commands in 16 to 32 ms. OpenShock hubs on USB are only tested with a simulated hub so far, reports are welcome. It is off until you switch it on. Test it first with **Test beep** and with the shocker off your body.
 
 - The hub answers every command it takes, and only then the avatar hears `Success`. It means the hub has it, not that the shocker heard it.
 - Your maximums, STOP and the ticks count as before. STOP goes out over USB and over the internet.
