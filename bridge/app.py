@@ -36,7 +36,7 @@ class Engine:
             emit("log", f"Port {settings.listen_port} is used by another program. The bridge takes a free one")
             self.vrchat = VRChat(self._message, emit)
         self.core = Core(settings, self.vrchat.send, self.vrchat.read, emit)
-        self.ways, self._usb_lock = usb.PiShock(), asyncio.Lock()
+        self.ways, self._usb_lock = {"pishock": usb.Ways(), "openshock": usb.Ways()}, asyncio.Lock()
         self._running: dict[str, asyncio.Task] = {}      # one per connection: pishock, openshock, usb
         self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
 
@@ -71,17 +71,19 @@ class Engine:
         finally:
             self.emit("shockers", None)
         await self._drop("pishock")
-        self.ways.broker = pishock.Broker(username, key, s.user_id, self.emit)
-        self._run("pishock", self.ways.broker, self.ways)
+        self._run("pishock", pishock.Broker(username, key, s.user_id, self.emit))
 
     async def use_usb(self, on: bool) -> None:
-        """PiShock again: the hub on the cable. Works next to the internet and also without an account."""
+        """The hub on the cable, for both services. Works next to the internet and also without it."""
         async with self._usb_lock:      # two quick clicks must not open the port twice
             await self._drop("usb")
-            self.ways.hub = None
+            hub = usb.Hub(self.settings, self.emit, self._usb_info) if on else None
+            for name, ways in self.ways.items():
+                ways.hub = hub
+                if on:
+                    self.core.services[name] = ways
             if on:
-                self.ways.hub = usb.Hub(self.emit, self.settings.usb_port, self._usb_info)
-                self._run("usb", self.ways.hub, self.ways)
+                self._running["usb"] = asyncio.create_task(hub.run())
             else:
                 self.emit("usb", "off")
 
@@ -96,6 +98,7 @@ class Engine:
         except pishock.PiShockError as exc:
             self.emit("log", str(exc))
             return
+        service.on_shockers, service.watch = self._openshock_list, self._openshock_on_usb
         await self._drop("openshock")
         self._run("openshock", service)
         try:
@@ -105,8 +108,20 @@ class Engine:
             self.emit("log", f"Could not read the OpenShock shocker list: {pishock.reason(exc)}")
         self.emit("shockers", None)
 
-    def _run(self, name: str, connection, service=None) -> None:
-        self.core.services["pishock" if name == "usb" else name] = service or connection
+    def _openshock_on_usb(self) -> bool:
+        hub = self.ways["openshock"].hub
+        return hub is not None and hub.connected and hub.firmware == "openshock"
+
+    def _openshock_list(self, found: list[Shocker]) -> None:
+        paused = {s.uid: s.paused for s in self.settings.shockers}
+        self.settings.merge(found)
+        if paused != {s.uid: s.paused for s in self.settings.shockers}:
+            self.settings.save()
+            self.emit("shockers", None)
+
+    def _run(self, name: str, connection) -> None:
+        self.ways[name].net = connection
+        self.core.services[name] = self.ways[name]
         self._running[name] = asyncio.create_task(connection.run())
 
     async def _drop(self, *names: str) -> None:
@@ -217,7 +232,7 @@ class Window:
         line = tk.Frame(c, bg=CARD)
         line.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         self.usb_on = tk.BooleanVar(value=self.settings.usb)
-        ttk.Checkbutton(line, text="Use the PiShock hub on USB when it is plugged in", variable=self.usb_on, command=self.switch_usb).pack(side="left")
+        ttk.Checkbutton(line, text="Use the hub on USB when it is plugged in", variable=self.usb_on, command=self.switch_usb).pack(side="left")
         self.usb_label = self._label(line, font=self.small)
         self.usb_label.pack(side="right")
         self.token = tk.StringVar()
@@ -349,12 +364,12 @@ class Window:
 
     def refresh(self) -> None:
         """Read the lists again, only where something is set up."""
-        services = self.engine.core.services
-        if "openshock" in services:
+        ways = self.engine.ways
+        if ways["openshock"].net is not None:
             self.connect_openshock()
         if self.settings.usb:
             self.engine.do(self.engine.use_usb(True))
-        if self.engine.ways.broker is not None or not services:
+        if ways["pishock"].net is not None or not (self.settings.usb or ways["openshock"].net is not None):
             self.connect()
 
     def _save_key(self, key: str) -> None:

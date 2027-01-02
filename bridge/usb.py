@@ -1,9 +1,10 @@
-"""The PiShock hub on a USB cable: no internet between the press and the hub.
+"""The hub on a USB cable, with the firmware of PiShock or of OpenShock: no internet between the press and the hub.
 
-The hub repeats every command it takes ("Received JSON: ..."), and publish() returns only then. That means the hub has
-it, one step further than the reply of the server. Nobody can say whether the shocker itself heard it.
+The hub answers every command it takes, and publish() returns only then. PiShock repeats it ("Received JSON: ..."),
+OpenShock says "Command sent". That means the hub has it, one step further than the reply of the server. Nobody can
+say whether the shocker itself heard it.
 
-What the hub prints also holds the names and PASSWORDS of its Wi-Fi. Only the fields named here are read. A line is
+What a hub prints can also hold the names and PASSWORDS of its Wi-Fi. Only the fields named here are read. A line is
 never logged, saved or put into an error.
 """
 from __future__ import annotations
@@ -16,16 +17,24 @@ from concurrent.futures import ThreadPoolExecutor
 from .pishock import PiShockError
 from .settings import Settings, Shocker
 
-CHIPS = {(0x1A86, 0x7523), (0x1A86, 0x55D4)}    # PiShock Next and Lite, but many other gadgets have the same
+PISHOCK_CHIPS = {(0x1A86, 0x7523), (0x1A86, 0x55D4)}     # Next and Lite, but many other gadgets have the same
+OTHER_CHIPS = {(0x1A86, 0x55D3), (0x10C4, 0xEA60), (0x0403, 0x6001), (0x0403, 0x6015)}   # boards people build hubs from
+ESPRESSIF = 0x303A      # boards with USB in the main chip, like the OpenShock Core
 OPS = {"zap": "shock", "vibrate": "vibrate", "beep": "beep", "stop": "end"}
-INFO, TAKEN = "TERMINALINFO:", "Received JSON:"
+OS_TYPES = {"zap": "shock", "vibrate": "vibrate", "beep": "sound", "stop": "stop"}
+OS_SHORTEST = 300       # ms
+INFO, TAKEN, SYSTEM = "TERMINALINFO:", "Received JSON:", "$SYS$|"
+BOARD = re.compile(r"^\s*Board:\s+\S")
 RADIO = re.compile(r"Transmitter loop starting|Transmitter task going|task going sleepy")
 START = re.compile(r"(rst|boot|load):0x|entry 0x")      # the first lines of every start; one is enough, letters get lost
 
 
-def find_ports() -> list[str]:
+def find_ports(openshock: bool = False) -> list[str]:
+    """PiShock's chips first. The others only for somebody who has OpenShock shockers."""
     from serial.tools import list_ports
-    return sorted(p.device for p in list_ports.comports() if (p.vid, p.pid) in CHIPS)
+    there = sorted(list_ports.comports(), key=lambda p: p.device)
+    first = [p.device for p in there if (p.vid, p.pid) in PISHOCK_CHIPS]
+    return first + [p.device for p in there if openshock and ((p.vid, p.pid) in OTHER_CHIPS or p.vid == ESPRESSIF)]
 
 
 def open_port(name: str):
@@ -42,15 +51,20 @@ class Hub:
     ANSWER = 1.5            # how long it may take to tell about itself
     ASK_EVERY = 10.0        # notices a hub that hangs, and a shocker that was paused on the website
     LOOK_EVERY = 3.0        # for a hub that was just plugged in
-    LEAVE_ALONE = 15.0      # something is there, but it is no hub or it is in use
+    LEAVE_ALONE = 15.0      # something is there, but it is in use
+    SETTLE = 10.0           # online, but it does not say that its radio is on: wait this long first
+    EXPLAIN = 75.0          # a hub that is still starting by then has a problem
 
-    def __init__(self, emit, port: str = "", on_info=None, find=find_ports, open_=open_port):
-        self.emit, self.wanted, self.on_info, self._find, self._open = emit, port, on_info, find, open_
+    def __init__(self, settings: Settings, emit, on_info=None, find=find_ports, open_=open_port):
+        self.settings, self.emit, self.on_info, self._find, self._open = settings, emit, on_info, find, open_
+        self.firmware = ""                      # pishock or openshock, once it has said so
         self.client_id = 0
         self.shockers: dict[int, bool] = {}     # ID: paused
         self.radio = False                      # sending before its radio is on makes the hub restart
         self.known = False
-        self._port, self._text, self._foreign = None, "", False
+        self._port, self._text = None, ""
+        self._online_since = self._starting_since = None
+        self._silent: set[str] = set()          # other gadgets with the same chip, left alone until they are plugged in again
         self._told: set[str] = set()            # the same trouble is told once, not every few seconds
         self._state = None
         self._last_order = -1e9
@@ -65,7 +79,11 @@ class Hub:
         return self._port is not None and self.known and self.radio
 
     def has(self, s: Shocker) -> bool:
-        return self.connected and s.service == "pishock" and s.shocker_id in self.shockers and s.client_id == self.client_id
+        if not self.connected or s.service != self.firmware:
+            return False
+        if self.firmware == "openshock":        # it sends to any number it is told and does not know its shockers
+            return bool(s.model) and s.rf_id is not None and s.client_id == self.settings.openshock_hub
+        return s.shocker_id in self.shockers and s.client_id == self.client_id
 
     # ---- what it says
     def _heard(self, port, data: bytes) -> None:
@@ -81,8 +99,10 @@ class Hub:
             self._read_info(line.split(INFO, 1)[1])
         elif TAKEN in line:
             self._read_taken(line.split(TAKEN, 1)[1])
-        elif "$SYS$|" in line:
-            self._foreign = True
+        elif SYSTEM in line:
+            self._read_system(line.split(SYSTEM, 1)[1])
+        elif self.firmware == "openshock" and BOARD.search(line):
+            self.known = self.radio = True      # its radio does not wait for the Wi-Fi
             self._news.set()
         elif START.search(line):
             self._forget("the hub has restarted")
@@ -98,9 +118,21 @@ class Hub:
             client = int(data["clientId"])
         except (ValueError, KeyError, TypeError, AttributeError):
             return      # letters got lost, it is asked again
-        self.client_id, self.shockers, self.known = client, shockers, True
+        self.firmware, self.client_id, self.shockers, self.known = "pishock", client, shockers, True
+        now = time.monotonic()
+        self._starting_since = self._starting_since or now
         if data.get("connected") is True:
-            self.radio = True       # it gets online only after its radio is on
+            self.radio = True       # it gets there only after its radio is on
+        elif data.get("subscriber") is True or (data.get("polled") is True and data.get("internet") is True):
+            # some firmware says connected = no all the time, although it is online and works
+            self._online_since = self._online_since or now
+            self.radio = self.radio or now - self._online_since >= self.SETTLE
+        else:
+            self._online_since = None
+        if not self.radio and now - self._starting_since >= self.EXPLAIN:
+            says = ", ".join(f"{k} {'yes' if data.get(k) is True else 'no'}" for k in ("internet", "polled", "subscriber", "connected"))
+            version = re.sub(r"[^0-9A-Za-z.\-]", "", str(data.get("version", "")))[:24]
+            self._say(f"WARNING: the hub on USB is still not online. It says: {says}, firmware {version}. Check its Wi-Fi")
         self._news.set()
         if self.on_info and self.connected:
             self.on_info(client, shockers)
@@ -118,9 +150,22 @@ class Hub:
         if not reply.done():
             reply.set_result(True)
 
+    def _read_system(self, text: str) -> None:
+        """OpenShock answers every command with Success, Error or Response."""
+        if not self.firmware:
+            self.firmware = "openshock"     # it does not know PiShock's question, and by that it is known
+            self._news.set()
+        if self._waiting is None or self._waiting[1].done():
+            return
+        if text.startswith("Success|Command sent"):
+            self._waiting[1].set_result(True)
+        elif text.startswith("Error|") and '|Command "{' not in text:       # not the answer to PiShock's question
+            self._waiting[1].set_exception(PiShockError("the hub refused it. Is its emergency stop pressed?"))
+
     def _forget(self, why: str) -> None:
         """It has to say again who it is and that its radio is on before it gets anything."""
         self.known = self.radio = False
+        self._online_since = self._starting_since = None
         if self._waiting and not self._waiting[1].done():
             self._waiting[1].set_exception(PiShockError(why))
         self._wake.set()        # ask it now, not at the next round
@@ -133,12 +178,23 @@ class Hub:
         self.emit("usb", state)
         if state == "connected":
             self._told.clear()
-            self._say(f"Hub on USB ready, {len(self.shockers)} shocker(s)")
+            self._say(self._ready())
         elif state == "starting":
             self._say("The hub on USB is starting. It needs Wi-Fi for that and takes up to a minute")
         elif before == "connected":
             self._told.clear()
             self._say("The hub on USB is gone or restarting")
+
+    def _ready(self) -> str:
+        if self.firmware == "pishock":
+            return f"PiShock hub on USB ready, {len(self.shockers)} shocker(s)"
+        hubs = {s.client_id for s in self.settings.shockers if s.rf_id is not None}
+        if not hubs:
+            return "OpenShock hub on USB ready. Connect with your token once, so that the bridge learns your shockers"
+        if self.settings.openshock_hub not in hubs:
+            return ("OpenShock hub on USB found, but you have several hubs and it does not say which one it is. "
+                    "The internet is used. See the readme: usb_openshock_hub")
+        return "OpenShock hub on USB ready"
 
     def _say(self, line: str) -> None:
         if line not in self._told:
@@ -146,13 +202,12 @@ class Hub:
             self.emit("log", line)
 
     # ---- the cable
-    async def _write(self, value: dict) -> None:
+    async def _write(self, line: str) -> None:
         port = self._port
         if port is None:
             raise PiShockError("the hub is not on USB")
-        line = (json.dumps(value, separators=(",", ":")) + "\n").encode()
         try:
-            await asyncio.get_running_loop().run_in_executor(self._pool, port.write, line)
+            await asyncio.get_running_loop().run_in_executor(self._pool, port.write, (line + "\n").encode())
         except Exception:
             self._lost(port)
             raise PiShockError("the USB connection to the hub was lost") from None
@@ -177,8 +232,9 @@ class Hub:
             self._wake.set()
 
     async def _ask(self) -> bool:
+        """Who are you? The first question is the one for PiShock, which does nothing in an OpenShock hub."""
         self._news.clear()
-        await self._write({"cmd": "info"})
+        await self._write("$version" if self.firmware == "openshock" else '{"cmd":"info"}')
         try:
             await asyncio.wait_for(self._news.wait(), self.ANSWER)
             return True
@@ -193,7 +249,7 @@ class Hub:
         except Exception:
             self._say(f"{name} can't be opened. Is another program using the hub, like VRCOSC or MultiShock?")
             return False
-        self._port, self._text, self._foreign = port, "", False
+        self._port, self._text, self.firmware = port, "", ""
         self._gone = False
         thread = threading.Thread(target=self._listen, args=(port, loop), daemon=True)
         thread.start()
@@ -204,13 +260,12 @@ class Hub:
                 if time.monotonic() - self._last_order > 3 or not self.connected:
                     missed = 0 if await self._ask() else missed + 1
                 was_hub = was_hub or self.known
-                if self._foreign and not self.known:
-                    self._say("The hub on USB runs the OpenShock firmware. USB works only with PiShock's own firmware so far")
-                    return False
                 if missed >= 3:
                     if was_hub:
                         self._forget("the hub on USB does not answer")
                         self._show()
+                    else:
+                        self._silent.add(name)
                     return was_hub
                 try:
                     await asyncio.wait_for(self._wake.wait(), .2 if missed or not self.known else
@@ -239,7 +294,11 @@ class Hub:
         try:
             while True:
                 self._show()
-                names = [self.wanted] if self.wanted else await loop.run_in_executor(self._pool, self._find)
+                wide = any(s.rf_id is not None for s in self.settings.shockers)
+                wanted = self.settings.usb_port
+                names = [wanted] if wanted else await loop.run_in_executor(self._pool, self._find, wide)
+                self._silent &= set(names)
+                names = [n for n in names if n == wanted or n not in self._silent]
                 if not names:
                     self._say("No hub found on USB. It needs a cable that carries data, not only power")
                 wait = self.LEAVE_ALONE if names else self.LOOK_EVERY
@@ -253,14 +312,21 @@ class Hub:
 
     # ---- commands
     async def _order(self, shocker: Shocker, action: str, strength: int, ms: int) -> None:
-        value = {"id": shocker.shocker_id, "op": OPS[action], "duration": int(ms)}
-        if action in ("zap", "vibrate"):
-            value["intensity"] = int(strength)
+        if self.firmware == "openshock":
+            value = {"model": shocker.model, "id": shocker.rf_id, "type": OS_TYPES[action], "intensity": int(strength),
+                     "durationMs": max(OS_SHORTEST, int(ms))}
+            line, who = "$rftransmit " + json.dumps(value, separators=(",", ":")), ()
+        else:
+            value = {"id": shocker.shocker_id, "op": OPS[action], "duration": int(ms)}
+            if action in ("zap", "vibrate"):
+                value["intensity"] = int(strength)
+            line = json.dumps({"cmd": "operate", "value": value}, separators=(",", ":"))
+            who = value["id"], value["op"], value["duration"], value.get("intensity", 0)
         reply = asyncio.get_running_loop().create_future()
-        self._waiting = (value["id"], value["op"], value["duration"], value.get("intensity", 0)), reply
+        self._waiting = who, reply
         self._last_order = time.monotonic()
         try:
-            await self._write({"cmd": "operate", "value": value})
+            await self._write(line)
             await asyncio.wait_for(reply, self.TAKEN_WITHIN)
         except asyncio.TimeoutError:
             self._forget("")        # it may have restarted
@@ -272,11 +338,11 @@ class Hub:
                 reply.exception()       # seen, even if the write failed first
 
     async def publish(self, shocker: Shocker, action: str, strength: int, ms: int) -> None:
-        """Sends once, never again by itself. Raises unless the hub repeats this command."""
+        """Sends once, never again by itself. Raises unless the hub says that it took this command."""
         async with self._one:
             if not self.has(shocker):
                 raise PiShockError("the hub is not on USB any more")
-            if self.shockers[shocker.shocker_id]:
+            if self.firmware == "pishock" and self.shockers[shocker.shocker_id]:
                 raise PiShockError("the shocker is paused on the PiShock website")
             await self._order(shocker, action, strength, ms)
 
@@ -293,30 +359,30 @@ class Hub:
         return False
 
 
-class PiShock:
-    """What the rules see as PiShock: the hub on USB if it is there, otherwise the internet.
+class Ways:
+    """What the rules see as PiShock or as OpenShock: the hub on USB if it is there, otherwise the internet.
 
     The way is chosen before sending. A command that got no reply on one way is NOT sent again on the other one,
     because nobody knows whether the shocker already got it.
     """
     def __init__(self):
-        self.broker = self.hub = None
+        self.net = self.hub = None
 
     @property
     def connected(self) -> bool:
-        return any(w is not None and w.connected for w in (self.hub, self.broker))
+        return any(w is not None and w.connected for w in (self.hub, self.net))
 
     async def publish(self, shocker: Shocker, action: str, strength: int, ms: int) -> str:
         if self.hub is not None and self.hub.has(shocker):
             await self.hub.publish(shocker, action, strength, ms)
             return " over USB"
-        if self.broker is None or not self.broker.connected:
-            raise PiShockError("this shocker is not on the USB hub, and PiShock is not connected over the internet")
-        await self.broker.publish(shocker, action, strength, ms)
+        if self.net is None or not self.net.connected:
+            raise PiShockError("this shocker can't be reached over USB, and there is no connection over the internet")
+        await self.net.publish(shocker, action, strength, ms)
         return ""
 
     async def stop(self, shocker: Shocker) -> bool:
-        ways = [w for w in (self.hub, self.broker) if w is not None]
+        ways = [w for w in (self.hub, self.net) if w is not None]
         return any(await asyncio.gather(*(w.stop(shocker) for w in ways)))
 
 

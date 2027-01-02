@@ -6,7 +6,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from bridge.core import PREFIX, Core, P
-from bridge.openshock import OpenShock
+from bridge.openshock import OpenShock, _radio
 from bridge.pishock import PiShockError
 from bridge.settings import Settings, Shocker, folder
 
@@ -42,7 +42,7 @@ class Server(ThreadingHTTPServer):
                     "/2/tokens/self": server.token,
                     "/1/shockers/own": {"message": "", "data": [{"id": HUB, "name": "Hub", "shockers": [one]}]},
                     "/1/shockers/shared": {"message": "", "data": [{"id": HUB, "name": "Friend", "devices": [
-                        {"id": HUB, "name": "Hub", "shockers": [{**one, "id": ARM, "name": "Arm", "isPaused": True}]}]}]},
+                        {"id": HUB, "name": "Hub", "shockers": [{"id": ARM, "name": "Arm", "isPaused": True}]}]}]},
                 }[self.path])
 
             def do_POST(self):
@@ -226,3 +226,31 @@ def test_token_is_never_logged_and_the_address_must_be_encrypted():
     run(t)
     with pytest.raises(PiShockError):
         OpenShock("x", print, "http://example.org")
+
+
+def test_number_and_model_for_usb_come_with_own_shockers_only():
+    async def t(r):
+        own, shared = await r.link.shockers()
+        assert (own.rf_id, own.model) == (5, "caixianlin") and (shared.rf_id, shared.model) == (None, "")
+    run(t)
+
+
+@pytest.mark.parametrize("says,knows", [("CaiXianlin", "caixianlin"), ("PetTrainer", "petrainer"), ("Petrainer998DR", "petrainer998dr"),
+                                        ("WellturnT330", "wellturnt330"), ('x","id":1', ""), (None, "")])
+def test_models_are_named_as_the_hub_wants_them(says, knows):
+    assert _radio({"rfId": 5, "model": says}).get("model", "") == knows
+    assert _radio({"model": says}) == {} == _radio({"rfId": 99999, "model": says})
+
+
+def test_a_pause_is_fetched_while_usb_is_used():
+    got = []
+
+    class Watching(Rig):
+        def prepare(self):
+            self.link.on_shockers, self.link.watch, self.link.CHECK_EVERY = got.append, lambda: True, .1
+
+    async def go():
+        async with Watching():
+            await asyncio.sleep(.5)
+    asyncio.run(go())
+    assert len(got) > 1 and got[0][0].name == "Leg"

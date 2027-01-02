@@ -6,6 +6,7 @@ so a press does not have to wait for a new handshake.
 from __future__ import annotations
 import asyncio
 import json
+import re
 import select
 import ssl
 import threading
@@ -24,6 +25,15 @@ REFUSED = {401: "the token is wrong or has expired", 403: "not allowed for this 
            404: "this shocker is not known", 412: "the shocker is paused", 429: "too many commands in one minute"}
 
 
+def _radio(s: dict) -> dict:
+    """The number and model of an own shocker as its hub calls them. Shared ones come without."""
+    model = str(s.get("model") or "").lower().replace("pettrainer", "petrainer")
+    number = s.get("rfId")
+    if isinstance(number, int) and 0 <= number <= 65535 and re.fullmatch(r"[a-z0-9]{1,32}", model):
+        return {"rf_id": number, "model": model}
+    return {}
+
+
 class OpenShock:
     ACK_TIMEOUT = 3.0       # the avatar waits 5 s
     CHECK_EVERY = 20.0      # keeps a connection warm and notices changes of the token
@@ -35,6 +45,7 @@ class OpenShock:
         self._token, self.emit, self._part = token, emit, part
         self.connected = False
         self.lowest_percent, self.lowest_ms = 0, SHORTEST
+        self.on_shockers, self.watch = None, lambda: False      # USB does not ask the server, so a pause has to be fetched
         self._idle: list[HTTPConnection] = []
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(6, "openshock")
@@ -101,7 +112,7 @@ class OpenShock:
                 groups = (await self._ask("GET", path))["data"]
                 hubs = groups if inner is None else [h for g in groups for h in g[inner]]
                 found += [Shocker(str(uuid.UUID(h["id"])), str(uuid.UUID(s["id"])), str(s.get("name") or "Shocker"),
-                                  bool(s.get("isPaused")), service="openshock") for h in hubs for s in h["shockers"]]
+                                  bool(s.get("isPaused")), service="openshock", **_radio(s)) for h in hubs for s in h["shockers"]]
             except (KeyError, TypeError, ValueError):
                 raise PiShockError("OpenShock: the shocker list can't be read") from None
         return found
@@ -120,6 +131,8 @@ class OpenShock:
                         if self.lowest_percent:
                             self.emit("log", f"WARNING: your OpenShock token has a minimum of {self.lowest_percent} %. "
                                              "Weaker commands are not sent, because OpenShock would raise them")
+                    if self.on_shockers and self.watch():
+                        self.on_shockers(await self.shockers())
                     await asyncio.sleep(self.CHECK_EVERY)
                 except Exception as exc:
                     why = reason(exc)

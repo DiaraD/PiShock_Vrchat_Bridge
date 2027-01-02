@@ -19,6 +19,8 @@ class Shocker:
     paused: bool = False
     on: bool = False        # ticked in the window
     service: str = "pishock"
+    rf_id: int | None = None    # OpenShock: the number and model it has by radio, needed on USB. Only known for own ones
+    model: str = ""
 
     @property
     def uid(self) -> str:
@@ -34,7 +36,8 @@ def _shocker(x: dict) -> Shocker:
     service = str(x.get("service", "pishock"))
     kind = {"pishock": int, "openshock": lambda v: str(uuid.UUID(v))}[service]
     return Shocker(kind(x["client_id"]), kind(x["shocker_id"]), str(x.get("name", "Shocker")),
-                   bool(x.get("paused")), bool(x.get("on")), service)
+                   bool(x.get("paused")), bool(x.get("on")), service,
+                   int(x["rf_id"]) if x.get("rf_id") is not None else None, str(x.get("model") or ""))
 
 
 @dataclass
@@ -47,8 +50,9 @@ class Settings:
     vibrate_s: float = 1.0
     beep_s: float = 1.0
     openshock_url: str = "https://api.openshock.app"      # change it for an own OpenShock server
-    usb: bool = False       # use the PiShock hub on USB when it is plugged in
+    usb: bool = False       # use the hub on USB when it is plugged in
     usb_port: str = ""      # empty = it is found by itself, otherwise for example COM5
+    usb_openshock_hub: str = ""     # only for people with several OpenShock hubs: the ID of the one on USB
     listen_port: int = 0    # 0 = VRChat finds the bridge by itself (OSCQuery)
     shockers: list[Shocker] = field(default_factory=list)
 
@@ -63,6 +67,12 @@ class Settings:
     def ticked(self) -> list[Shocker]:
         return [s for s in self.shockers if s.on]
 
+    @property
+    def openshock_hub(self) -> str:
+        """The OpenShock hub that is on USB. With several nobody can tell, so one has to be named."""
+        hubs = {s.client_id for s in self.shockers if s.rf_id is not None}
+        return self.usb_openshock_hub.lower() or (hubs.pop() if len(hubs) == 1 else "")
+
     def merge(self, found: list[Shocker]) -> None:
         """Take over names and paused states; keep the ticks and shockers added by hand."""
         first_time = not self.shockers
@@ -70,6 +80,8 @@ class Settings:
         for s in found:
             if s.uid in old:
                 old[s.uid].name, old[s.uid].paused = s.name, s.paused
+                if s.rf_id is not None:
+                    old[s.uid].client_id, old[s.uid].rf_id, old[s.uid].model = s.client_id, s.rf_id, s.model
             else:
                 old[s.uid] = s
         self.shockers = list(old.values())
@@ -91,6 +103,7 @@ class Settings:
             s.username, s.user_id = str(data.get("username", "")), int(data.get("user_id", 0))
             s.listen_port = int(data.get("listen_port", 0))
             s.usb, s.usb_port = data.get("usb") is True, str(data.get("usb_port") or "")
+            s.usb_openshock_hub = str(data.get("usb_openshock_hub") or "")
             s.openshock_url = str(data.get("openshock_url") or s.openshock_url)
             s.shockers = [_shocker(x) for x in data.get("shockers", [])]
             for name in LIMITS:
