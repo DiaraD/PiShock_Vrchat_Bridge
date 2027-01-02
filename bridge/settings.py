@@ -47,6 +47,8 @@ class Settings:
     vibrate_s: float = 1.0
     beep_s: float = 1.0
     openshock_url: str = "https://api.openshock.app"      # change it for an own OpenShock server
+    usb: bool = False       # use the PiShock hub on USB when it is plugged in
+    usb_port: str = ""      # empty = it is found by itself, otherwise for example COM5
     listen_port: int = 0    # 0 = VRChat finds the bridge by itself (OSCQuery)
     shockers: list[Shocker] = field(default_factory=list)
 
@@ -88,6 +90,7 @@ class Settings:
             data = json.loads(path.read_text(encoding="utf-8"))
             s.username, s.user_id = str(data.get("username", "")), int(data.get("user_id", 0))
             s.listen_port = int(data.get("listen_port", 0))
+            s.usb, s.usb_port = data.get("usb") is True, str(data.get("usb_port") or "")
             s.openshock_url = str(data.get("openshock_url") or s.openshock_url)
             s.shockers = [_shocker(x) for x in data.get("shockers", [])]
             for name in LIMITS:

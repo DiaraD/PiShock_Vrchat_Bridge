@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from . import __version__, openshock, pishock, settings as store
+from . import __version__, openshock, pishock, settings as store, usb
 from .core import Core
 from .settings import LIMITS, Settings, Shocker
 from .vrchat import VRChat
@@ -36,7 +36,8 @@ class Engine:
             emit("log", f"Port {settings.listen_port} is used by another program. The bridge takes a free one")
             self.vrchat = VRChat(self._message, emit)
         self.core = Core(settings, self.vrchat.send, self.vrchat.read, emit)
-        self._running: dict[str, asyncio.Task] = {}      # one connection per service
+        self.ways, self._usb_lock = usb.PiShock(), asyncio.Lock()
+        self._running: dict[str, asyncio.Task] = {}      # one per connection: pishock, openshock, usb
         self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
 
     def start(self) -> None:
@@ -69,7 +70,25 @@ class Engine:
             return
         finally:
             self.emit("shockers", None)
-        await self._use("pishock", pishock.Broker(username, key, s.user_id, self.emit))
+        await self._drop("pishock")
+        self.ways.broker = pishock.Broker(username, key, s.user_id, self.emit)
+        self._run("pishock", self.ways.broker, self.ways)
+
+    async def use_usb(self, on: bool) -> None:
+        """PiShock again: the hub on the cable. Works next to the internet and also without an account."""
+        async with self._usb_lock:      # two quick clicks must not open the port twice
+            await self._drop("usb")
+            self.ways.hub = None
+            if on:
+                self.ways.hub = usb.Hub(self.emit, self.settings.usb_port, self._usb_info)
+                self._run("usb", self.ways.hub, self.ways)
+            else:
+                self.emit("usb", "off")
+
+    def _usb_info(self, client_id: int, shockers: dict) -> None:
+        if usb.take_over(self.settings, client_id, shockers):
+            self.settings.save()
+            self.emit("shockers", None)
 
     async def connect_openshock(self, token: str) -> None:
         try:
@@ -77,7 +96,8 @@ class Engine:
         except pishock.PiShockError as exc:
             self.emit("log", str(exc))
             return
-        await self._use("openshock", service)
+        await self._drop("openshock")
+        self._run("openshock", service)
         try:
             self.settings.merge(await service.shockers())
             self.settings.save()
@@ -85,10 +105,9 @@ class Engine:
             self.emit("log", f"Could not read the OpenShock shocker list: {pishock.reason(exc)}")
         self.emit("shockers", None)
 
-    async def _use(self, name: str, service) -> None:
-        await self._drop(name)
-        self.core.services[name] = service
-        self._running[name] = asyncio.create_task(service.run())
+    def _run(self, name: str, connection, service=None) -> None:
+        self.core.services["pishock" if name == "usb" else name] = service or connection
+        self._running[name] = asyncio.create_task(connection.run())
 
     async def _drop(self, *names: str) -> None:
         for name in names or list(self._running):
@@ -137,7 +156,9 @@ class Window:
             self.log("The saved OpenShock token can't be read. Enter it again")
         if token:
             self.engine.do(self.engine.connect_openshock(token))
-        if not token and not (key and self.settings.username):
+        if self.settings.usb:
+            self.engine.do(self.engine.use_usb(True))
+        elif not token and not (key and self.settings.username):
             self.log("Fill in PiShock or OpenShock, whichever you have, then press Connect")
         self._tick()
 
@@ -193,12 +214,18 @@ class Window:
         self._label(c, "PiShock API key").grid(row=1, column=0, sticky="w")
         ttk.Entry(c, textvariable=self.key, show="•").grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Button(c, text="Connect", style="Gold.TButton", command=self.connect).grid(row=0, column=2, rowspan=2, sticky="ns", padx=(8, 0), pady=2)
+        line = tk.Frame(c, bg=CARD)
+        line.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.usb_on = tk.BooleanVar(value=self.settings.usb)
+        ttk.Checkbutton(line, text="Use the PiShock hub on USB when it is plugged in", variable=self.usb_on, command=self.switch_usb).pack(side="left")
+        self.usb_label = self._label(line, font=self.small)
+        self.usb_label.pack(side="right")
         self.token = tk.StringVar()
-        self._label(c, "OpenShock token").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(c, textvariable=self.token, show="•").grid(row=3, column=1, sticky="ew", pady=(8, 0))
-        ttk.Button(c, text="Connect", style="Gold.TButton", command=self.connect_openshock).grid(row=3, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self._label(c, "OpenShock token").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(c, textvariable=self.token, show="•").grid(row=4, column=1, sticky="ew", pady=(8, 0))
+        ttk.Button(c, text="Connect", style="Gold.TButton", command=self.connect_openshock).grid(row=4, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
         if store.big_bridge_available() and not self.settings.username:
-            ttk.Button(c, text="Use the login of the DG-LAB bridge", command=self.take_login).grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            ttk.Button(c, text="Use the login of the DG-LAB bridge", command=self.take_login).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
 
         self.list_card = self._card("Shockers: ticked ones react to the avatar")
 
@@ -315,12 +342,19 @@ class Window:
         else:
             self.log("The OpenShock token is missing. Make one on openshock.app with the permission shockers.use")
 
+    def switch_usb(self) -> None:
+        self.settings.usb = self.usb_on.get()
+        self.settings.save()
+        self.engine.do(self.engine.use_usb(self.settings.usb))
+
     def refresh(self) -> None:
         """Read the lists again, only where something is set up."""
         services = self.engine.core.services
         if "openshock" in services:
             self.connect_openshock()
-        if "pishock" in services or "openshock" not in services:
+        if self.settings.usb:
+            self.engine.do(self.engine.use_usb(True))
+        if self.engine.ways.broker is not None or not services:
             self.connect()
 
     def _save_key(self, key: str) -> None:
@@ -373,6 +407,8 @@ class Window:
                 self._status(self.pi_label, "PiShock", data, GREEN if data == "connected" else RED)
             elif kind == "openshock":
                 self._status(self.os_label, "OpenShock", data, GREEN if data == "connected" else RED)
+            elif kind == "usb":
+                self.usb_label.configure(text="" if data == "off" else f"●  {data}", fg={"connected": GREEN, "starting": AMBER}.get(data, RED))
             elif kind == "shockers":
                 self._show_shockers()
         heard = time.monotonic() - self.engine.core.last_heard

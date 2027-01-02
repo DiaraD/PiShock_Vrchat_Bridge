@@ -21,6 +21,14 @@ jobs:
       - run: pip install -r requirements.txt "pyinstaller>=6.12,<7" "pytest>=8,<10"
       - run: python -m pytest -q
       - run: pyinstaller --clean --noconfirm --onefile --windowed --name PiShock-VRChat-Bridge --icon bridge/icon.ico --add-data "bridge/icon.ico;bridge" --collect-submodules websockets --collect-submodules zeroconf main.py
+      - name: The USB part is inside it
+        shell: pwsh
+        run: |
+          $list = pyi-archive_viewer -l -r dist\PiShock-VRChat-Bridge.exe
+          foreach ($m in "serial.serialwin32", "serial.tools.list_ports_windows") {
+            if (-not ($list | Select-String -SimpleMatch $m)) { throw "$m is not packed" }
+          }
+          python -c "from bridge.usb import find_ports; print('ports:', find_ports())"
       - name: The icon is on the program and inside it
         shell: pwsh
         run: |

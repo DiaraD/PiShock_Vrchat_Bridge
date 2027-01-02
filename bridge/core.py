@@ -1,4 +1,4 @@
-"""The rules: one press on the avatar = one command = Success only if the server of the shocker confirmed it."""
+"""The rules: one press on the avatar = one command = Success only if the server or the hub on USB confirmed it."""
 from __future__ import annotations
 import asyncio
 import time
@@ -110,11 +110,11 @@ class Core:
         what = f"{action.capitalize()} {seconds:g} s" + (f" at {percent} %" if action != "beep" else "")
 
         async def one(s):
-            await self.services[s.service].publish(s, action, percent, round(seconds * 1000))
-            return round((time.monotonic() - begin) * 1000)     # from the press reaching the bridge to the reply
+            way = await self.services[s.service].publish(s, action, percent, round(seconds * 1000))
+            return f"{round((time.monotonic() - begin) * 1000)} ms{way or ''}"   # from the press reaching the bridge to the reply
         results = await asyncio.gather(*map(one, targets), return_exceptions=True)
         for s, r in zip(targets, results):
-            self.emit("log", f"{what} on {s.name}: " + (f"NOT confirmed, {reason(r)}" if isinstance(r, Exception) else f"confirmed in {r} ms"))
+            self.emit("log", f"{what} on {s.name}: " + (f"NOT confirmed, {reason(r)}" if isinstance(r, Exception) else f"confirmed in {r}"))
         good = any(not isinstance(r, BaseException) for r in results)
         if good and only is None and current == self._round and time.monotonic() - begin < self.TOO_LATE:
             await self._success(seconds, current)
